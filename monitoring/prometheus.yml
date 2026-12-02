@@ -1,0 +1,53 @@
+# Prometheus config for the live-game stack.
+#
+# Scrapes every pod in this namespace that has the usual annotations:
+#   prometheus.io/scrape: "true"
+#   prometheus.io/port:   "<port>"
+#   prometheus.io/path:   /metrics        (optional, defaults to /metrics)
+# Right now that's the origin (k8s/04-origin.yaml), the in-cluster simulator
+# (k8s/simulator.yaml) and redis-exporter (monitoring/redis-exporter.yaml).
+#
+# k6 doesn't get scraped: it pushes its results here through remote write
+# (Prometheus runs with --web.enable-remote-write-receiver).
+#
+# The proxy is deliberately NOT scraped: it has no /metrics of its own, and its
+# catch-all GET route would forward /metrics to the origin and hand back the
+# origin's numbers. Cache hits/misses come from Redis instead (redis-exporter).
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: pods
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          own_namespace: true
+    relabel_configs:
+      # only annotated, running pods
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        regex: "true"
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_phase]
+        regex: Running
+        action: keep
+      # custom path / port from the annotations
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        regex: ([^:]+)(?::\d+)?;(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      # (pod discovery makes one target per declared container port; every
+      # annotated pod here declares exactly one, so no de-duplication needed)
+      # nice labels for queries: app="game-origin", app="gamesim", app="redis-exporter"
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        target_label: app
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod

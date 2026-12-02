@@ -1,0 +1,24 @@
+# Everything for observability. Deploy with:
+#   kubectl apply -k monitoring/
+# (kustomize turns the config files below into ConfigMaps)
+resources:
+  - prometheus.yaml
+  - redis-exporter.yaml
+  - grafana.yaml
+
+generatorOptions:
+  disableNameSuffixHash: true # stable ConfigMap names, referenced by the Deployments
+
+configMapGenerator:
+  - name: prometheus-config
+    files:
+      - prometheus.yml
+  - name: grafana-datasources
+    files:
+      - grafana/datasources.yaml
+  - name: grafana-dashboard-providers
+    files:
+      - grafana/dashboard-providers.yaml
+  - name: grafana-dashboards
+    files:
+      - dashboards/live-game.json

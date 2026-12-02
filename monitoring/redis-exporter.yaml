@@ -1,0 +1,38 @@
+# Exposes Redis stats (keyspace hits/misses, keys, memory) for Prometheus.
+#
+# The proxy only uses Redis for cache lookups (GET) and stores (SETEX), so
+# Redis's keyspace hits/misses are exactly the proxy's cache hits/misses.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis-exporter
+  template:
+    metadata:
+      labels:
+        app: redis-exporter
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+        prometheus.io/path: /metrics
+    spec:
+      containers:
+        - name: redis-exporter
+          image: oliver006/redis_exporter:v1.99.0
+          env:
+            - name: REDIS_ADDR
+              value: redis://redis:6379 # Service from k8s/redis.yaml
+          ports:
+            - containerPort: 9121
+              name: metrics
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi

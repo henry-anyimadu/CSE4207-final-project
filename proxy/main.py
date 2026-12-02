@@ -7,14 +7,15 @@ import redis.asyncio as redis
 from fastapi import FastAPI, Request, Response
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
-ORIGIN_URL = os.getenv("ORIGIN_URL", "http://origin:8000")
+ORIGIN_URL = os.getenv("ORIGIN_URL", "http://game-origin:8000")
 CACHE_ENABLED = os.getenv("CACHE_ENABLED", "true").lower() == "true"
 
-# Per-endpoint TTL rules (seconds) matching Architecture A
+
 TTL_RULES: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"^/matches/\d+/leaderboard$"), int(os.getenv("TTL_LEADERBOARD", "1"))),
-    (re.compile(r"^/matches/\d+/players/\d+$"), int(os.getenv("TTL_PLAYER_STATS", "2"))),
+    (re.compile(r"^/matches/\d+/players/[^/]+$"), int(os.getenv("TTL_PLAYER_STATS", "2"))),
     (re.compile(r"^/matches/\d+/stats$"), int(os.getenv("TTL_MATCH_STATS", "5"))),
+    (re.compile(r"^/matches/\d+/state$"), int(os.getenv("TTL_MATCH_STATE", "1"))),
     (re.compile(r"^/matches/\d+/events/recent$"), int(os.getenv("TTL_RECENT_EVENTS", "1"))),
 ]
 

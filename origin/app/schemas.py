@@ -1,56 +1,118 @@
-"""Validation contracts used by the simulator and future caching proxy."""
-from datetime import datetime, timezone
-from typing import Literal
+"""Validation contract matching simulator/gamesim/models.py."""
+from datetime import datetime
+from enum import Enum
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, model_validator
-
-
-class PlayerCreate(BaseModel):
-    player_id: int = Field(gt=0)
-    username: str = Field(min_length=1, max_length=80)
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
-class TeamCreate(BaseModel):
-    team_id: int = Field(gt=0)
+class GameMode(str, Enum):
+    ARENA = "arena"
+    ROCKET = "rocket"
+
+
+class EventType(str, Enum):
+    MATCH_START = "match_start"
+    MATCH_END = "match_end"
+    TICK = "tick"
+    KILL = "kill"
+    DEATH = "death"
+    ASSIST = "assist"
+    DAMAGE = "damage"
+    HEADSHOT = "headshot"
+    GOAL = "goal"
+    SHOT = "shot"
+    SAVE = "save"
+    DEMO = "demo"
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", use_enum_values=True)
+
+
+class Vec3(_Strict):
+    x: float
+    y: float
+    z: float = 0.0
+
+
+class TeamInfo(_Strict):
+    team_id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=80)
-    players: list[PlayerCreate] = Field(min_length=1, max_length=100)
 
 
-class MatchCreate(BaseModel):
-    match_id: int = Field(gt=0)
-    duration_seconds: int = Field(default=600, gt=0, le=86400)
-    teams: list[TeamCreate] = Field(min_length=2, max_length=2)
-
-    @model_validator(mode="after")
-    def unique_ids(self):
-        if len({t.team_id for t in self.teams}) != len(self.teams):
-            raise ValueError("Team IDs must be unique within a match")
-        player_ids = [p.player_id for t in self.teams for p in t.players]
-        if len(set(player_ids)) != len(player_ids):
-            raise ValueError("Each player can belong to only one team in a match")
-        return self
+class PlayerInfo(_Strict):
+    player_id: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(min_length=1, max_length=80)
+    team_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
-class EventCreate(BaseModel):
-    event_id: str = Field(min_length=1, max_length=120)
-    type: Literal["kill", "death", "assist", "score", "boost"]
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    player_id: int = Field(gt=0)
-    target_player_id: int | None = Field(default=None, gt=0)
-    points: int = Field(default=0, ge=0, le=10000)
+class MatchStartPayload(_Strict):
+    kind: Literal["match_start"] = "match_start"
+    run_id: str = Field(min_length=1, max_length=64)
+    mode: GameMode
+    duration_s: int = Field(ge=0)
+    stats: list[str]
+    teams: list[TeamInfo] = Field(default_factory=list)
+    players: list[PlayerInfo]
+
+
+class PlayerState(_Strict):
+    player_id: str
+    pos: Vec3
     boost: int | None = Field(default=None, ge=0, le=100)
+    health: int | None = Field(default=None, ge=0, le=100)
+
+
+class TickPayload(_Strict):
+    kind: Literal["tick"] = "tick"
+    time_remaining_s: float | None = None
+    overtime: bool = False
+    team_scores: dict[str, int] = Field(default_factory=dict)
+    ball: Vec3 | None = None
+    players: list[PlayerState]
+
+
+class MatchEndPayload(_Strict):
+    kind: Literal["match_end"] = "match_end"
+    reason: Literal["time_expired", "overtime_goal", "score_limit", "shutdown"]
+    elapsed_s: float
+    team_scores: dict[str, int] = Field(default_factory=dict)
+    winner_team_id: str | None = None
+    winner_player_id: str | None = None
+
+
+Payload = Annotated[
+    MatchStartPayload | TickPayload | MatchEndPayload,
+    Field(discriminator="kind"),
+]
+
+
+class GameplayEvent(_Strict):
+    event_id: str = Field(min_length=1, max_length=120)
+    match_id: int
+    run_id: str = Field(min_length=1, max_length=64)
+    seq: int = Field(ge=0)
+    type: EventType
+    timestamp: datetime
+    game_time_s: float = Field(ge=0.0)
+    player_id: str | None = None
+    target_player_id: str | None = None
+    team_id: str | None = None
+    points: int = 0
+    stat: str | None = None
+    value: int = 1
+    team_score_delta: int = 0
+    payload: Payload | None = None
 
     @model_validator(mode="after")
-    def validate_by_type(self):
+    def validate_event(self):
         if self.timestamp.tzinfo is None or self.timestamp.utcoffset() is None:
             raise ValueError("timestamp must include a timezone, e.g. Z")
-        if self.type == "kill":
-            if self.target_player_id is None or self.target_player_id == self.player_id:
-                raise ValueError("kill requires a different target_player_id")
-        elif self.target_player_id is not None:
-            raise ValueError("target_player_id is only allowed for kill events")
-        if self.type == "boost" and self.boost is None:
-            raise ValueError("boost events require boost between 0 and 100")
-        if self.type != "boost" and self.boost is not None:
-            raise ValueError("boost is only allowed for boost events")
+        if self.type == EventType.MATCH_START.value and not isinstance(self.payload, MatchStartPayload):
+            raise ValueError("match_start requires a match_start payload")
+        if self.type == EventType.TICK.value and not isinstance(self.payload, TickPayload):
+            raise ValueError("tick requires a tick payload")
+        if self.type == EventType.MATCH_END.value and not isinstance(self.payload, MatchEndPayload):
+            raise ValueError("match_end requires a match_end payload")
         return self

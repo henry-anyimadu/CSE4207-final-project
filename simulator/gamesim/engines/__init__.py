@@ -18,4 +18,4 @@ def create_engine(match_id: int, spec: MatchGroup, seed: int, epoch: datetime | 
     return ENGINES[GameMode(spec.mode)](match_id, spec, seed, epoch)
 
 
-__all__ = ["ENGINES", "ArenaEngine", "GameEngine", "RocketEngine", "create_engine", "timeline"]
+__all__ = ["ENGINES", "GameEngine", "ArenaEngine", "RocketEngine", "create_engine", "timeline"]

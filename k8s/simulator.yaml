@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gamesim
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gamesim
+  template:
+    metadata:
+      labels:
+        app: gamesim
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "9100"
+    spec:
+      containers:
+        - name: gamesim
+          image: alfredsaccount/gamesim:v1
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 9100
+              name: metrics
+          env:
+            - name: ORIGIN_URL
+              value: "http://game-origin:8000"
+            - name: GAMESIM_CONFIG
+              value: "/app/scenarios/benchmark.yaml"
+            - name: GAMESIM_SEED
+              value: "4207"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gamesim
+spec:
+  type: ClusterIP
+  selector:
+    app: gamesim
+  ports:
+    - name: metrics
+      port: 9100
+      targetPort: 9100

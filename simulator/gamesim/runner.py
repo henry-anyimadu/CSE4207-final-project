@@ -1,12 +1,12 @@
 """Real-time runner: paces each match's timeline against the wall clock and
-hands events to the sink.
+hands requests to the sink.
 
 Per match there is one producer (the engine timeline) and one sender. The
-sender keeps up to ``concurrency_per_match`` POSTs in flight, but treats
-``match_start`` and ``match_end`` as barriers: everything before a barrier is
-acknowledged before the barrier is sent, and the barrier is acknowledged
-before anything after it. So the origin always sees a match created before
-any of its events, and the match ends only after all of its events landed.
+sender keeps up to ``concurrency_per_match`` events in flight, but treats
+``create_match`` and ``finish_match`` as barriers: everything before a barrier
+is acknowledged before it is sent, and the barrier is acknowledged before
+anything after it. So the origin always has the match before its events, and
+the match is finished only after all of its events landed.
 """
 
 from __future__ import annotations
@@ -22,14 +22,13 @@ from datetime import UTC, datetime
 from . import metrics
 from .config import MatchGroup, SimConfig
 from .engines import create_engine, timeline
-from .models import EventType, GameplayEvent
-from .sinks import DUPLICATE, FAILED, OK, HttpSink, Sink, build_sink, register_match_mode
-
-DROPPED = "dropped"  # still queued when shutdown was requested
+from .models import Op
+from .sinks import DUPLICATE, FAILED, OK, OriginSink, Sink, build_sink, register_match_mode
 
 log = logging.getLogger("gamesim.runner")
 
-BARRIERS = {EventType.MATCH_START.value, EventType.MATCH_END.value}
+BARRIERS = {"create_match", "finish_match"}
+DROPPED = "dropped"  # still queued when shutdown was requested
 FIXED_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -51,50 +50,50 @@ class MatchSender:
         stop: asyncio.Event | None = None,
     ):
         self.match_id, self.mode, self.sink = match_id, mode, sink
-        self.stop = stop or asyncio.Event()
         self.concurrency = concurrency
-        self.queue: asyncio.Queue[GameplayEvent | None] = asyncio.Queue(maxsize=queue_size)
+        self.queue: asyncio.Queue[Op | None] = asyncio.Queue(maxsize=queue_size)
         self.stats = stats
+        self.stop = stop or asyncio.Event()
         self.acked = -1
         self._mid = str(match_id)
 
-    async def put(self, ev: GameplayEvent) -> None:
-        await self.queue.put(ev)  # blocks when full -> backpressure on the producer
+    async def put(self, op: Op) -> None:
+        await self.queue.put(op)  # blocks when full -> backpressure on the producer
         metrics.QUEUE_DEPTH.labels(self._mid).set(self.queue.qsize())
 
     async def close(self) -> None:
         await self.queue.put(None)
 
-    async def _send(self, ev: GameplayEvent, must_deliver: bool = False) -> None:
-        outcome = await self.sink.send(ev, must_deliver=must_deliver)
+    async def _send(self, op: Op, must_deliver: bool = False) -> None:
+        outcome = await self.sink.send(op, must_deliver=must_deliver)
         self.stats.sent[outcome] += 1
-        metrics.EVENTS_SENT.labels(self.mode, ev.type, outcome).inc()
-        if outcome != FAILED and ev.seq > self.acked:
-            self.acked = ev.seq
-            metrics.ACKED_SEQ.labels(self._mid, self.mode).set(ev.seq)
+        metrics.EVENTS_SENT.labels(self.mode, op.type, outcome).inc()
+        if outcome != FAILED and op.seq > self.acked:
+            self.acked = op.seq
+            metrics.ACKED_SEQ.labels(self._mid, self.mode).set(op.seq)
 
     async def run(self) -> None:
         inflight: set[asyncio.Task] = set()
         while True:
-            ev = await self.queue.get()
+            op = await self.queue.get()
             metrics.QUEUE_DEPTH.labels(self._mid).set(self.queue.qsize())
-            if ev is None:
+            if op is None:
                 break
             if self.stop.is_set():
                 # shutting down: don't hammer the origin with a stale backlog
                 self.stats.sent[DROPPED] += 1
-                metrics.EVENTS_SENT.labels(self.mode, ev.type, DROPPED).inc()
+                metrics.EVENTS_SENT.labels(self.mode, op.type, DROPPED).inc()
                 continue
-            if ev.type in BARRIERS:
+            if op.kind in BARRIERS:
                 if inflight:
                     await asyncio.gather(*inflight)
                     inflight.clear()
-                await self._send(ev, must_deliver=True)
+                await self._send(op, must_deliver=True)
                 continue
             while len(inflight) >= self.concurrency:
                 done, _ = await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
                 inflight -= done
-            inflight.add(asyncio.create_task(self._send(ev)))
+            inflight.add(asyncio.create_task(self._send(op)))
         if inflight:
             await asyncio.gather(*inflight)
 
@@ -134,43 +133,47 @@ async def run_slot(
         sender_task = asyncio.create_task(sender.run())
         metrics.ACTIVE_MATCHES.labels(mode).inc()
         log.info(
-            "match %d started (%s, %d players, %.1f actions/s, %.0f Hz ticks, %ss)",
+            "match %d started (%s, %d players, %.1f actions/s, %ss)",
             match_id,
             mode,
             group.player_count,
             group.actions_per_second,
-            group.tick_hz,
-            group.duration_s or "endless",
+            group.duration_s,
         )
         start = loop.time()
         mid = str(match_id)
         end_reason = None
         try:
-            for t, evs in timeline(engine):
+            for t, ops in timeline(engine):
                 if stop.is_set():
                     break
                 lag = loop.time() - (start + t / cfg.speed)
                 metrics.SCHEDULE_LAG.labels(mid).set(max(0.0, lag))
                 if lag < 0 and await _sleep_or_stop(stop, -lag):
                     break
-                for ev in evs:
+                for op in ops:
                     stats.generated += 1
-                    metrics.EVENTS_GENERATED.labels(mode, ev.type).inc()
-                    metrics.LATEST_SEQ.labels(mid, mode).set(ev.seq)
-                    if ev.type == EventType.MATCH_END.value:
-                        end_reason = ev.payload.reason
-                    await sender.put(ev)
+                    metrics.EVENTS_GENERATED.labels(mode, op.type).inc()
+                    metrics.LATEST_SEQ.labels(mid, mode).set(op.seq)
+                    if op.kind == "finish_match":
+                        end_reason = op.reason
+                    await sender.put(op)
         finally:
             await sender.close()
             await sender_task
             metrics.ACTIVE_MATCHES.labels(mode).dec()
         if end_reason:
             metrics.MATCHES_FINISHED.labels(mode, end_reason).inc()
-            log.info("match %d finished (%s) after %.1fs game time", match_id, end_reason, engine.game_time)
+            log.info("match %d finished (%s): %s", match_id, end_reason, engine.result())
         if group.on_end != "restart" or stop.is_set():
             return
         metrics.forget_match(match_id, mode)
         match_id = ids.next()
+
+
+def _summary(stats: Stats) -> tuple:
+    s = stats.sent
+    return s[OK], s[DUPLICATE], s[FAILED], s[DROPPED], stats.generated
 
 
 async def _report(stop: asyncio.Event, stats: Stats, every: float = 10.0) -> None:
@@ -179,13 +182,9 @@ async def _report(stop: asyncio.Event, stats: Stats, every: float = 10.0) -> Non
         now = time.monotonic()
         total = stats.sent[OK] + stats.sent[DUPLICATE] + stats.sent[FAILED]
         log.info(
-            "sent %.1f ev/s | ok=%d dup=%d failed=%d dropped=%d | generated=%d",
+            "sent %.1f req/s | ok=%d dup=%d failed=%d dropped=%d | generated=%d",
             (total - last) / (now - last_t),
-            stats.sent[OK],
-            stats.sent[DUPLICATE],
-            stats.sent[FAILED],
-            stats.sent[DROPPED],
-            stats.generated,
+            *_summary(stats),
         )
         last, last_t = total, now
 
@@ -199,7 +198,7 @@ async def run(
     stats = Stats()
     await sink.start()
     try:
-        if isinstance(sink, HttpSink):
+        if isinstance(sink, OriginSink):
             await sink.wait_for_origin()
         ids = IdAllocator(max(cfg.match_ids()) + 1)
         slots = [
@@ -215,36 +214,23 @@ async def run(
         await reporter
     finally:
         await sink.close()
-    log.info(
-        "done: ok=%d dup=%d failed=%d dropped=%d generated=%d",
-        stats.sent[OK],
-        stats.sent[DUPLICATE],
-        stats.sent[FAILED],
-        stats.sent[DROPPED],
-        stats.generated,
-    )
+    log.info("done: ok=%d dup=%d failed=%d dropped=%d generated=%d", *_summary(stats))
     return stats
 
 
-def generate(cfg: SimConfig, max_game_s: float | None = None, epoch: datetime = FIXED_EPOCH) -> Iterator[GameplayEvent]:
-    """Offline mode: every match's full event stream, merged by game time, no sleeping.
-
-    Fully deterministic (fixed epoch), so the output works as a fixture for
-    origin tests. ``on_end: restart`` is ignored here; endless matches need
-    ``max_game_s``.
-    """
+def generate(cfg: SimConfig, max_game_s: float | None = None, epoch: datetime = FIXED_EPOCH) -> Iterator[Op]:
+    """Offline mode: every match's requests merged by game time, no sleeping, fixed epoch
+    (fully deterministic). ``on_end: restart`` is ignored here."""
     streams = []
     for g in cfg.matches:
         for i in range(g.count):
-            if not g.duration_s and not max_game_s:
-                raise ValueError("endless match (duration_s: 0) needs --max-game-seconds in generate mode")
             engine = create_engine(g.match_id_start + i, g, cfg.seed, epoch=epoch)
 
             def stream(engine=engine):
-                for t, evs in timeline(engine):
+                for t, ops in timeline(engine):
                     if max_game_s is not None and t > max_game_s:
                         return
-                    yield from evs
+                    yield from ops
 
             streams.append(stream())
-    yield from heapq.merge(*streams, key=lambda e: (e.game_time_s, e.match_id, e.seq))
+    yield from heapq.merge(*streams, key=lambda o: (o.game_time_s, o.match_id, o.seq))

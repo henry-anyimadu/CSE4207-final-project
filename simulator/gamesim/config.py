@@ -11,15 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .models import GameMode
 
-ARENA_REQUIRED_STATS = {"kills", "deaths"}
-ARENA_OPTIONAL_STATS = {"assists", "damage", "headshots"}
-ROCKET_REQUIRED_STATS = {"goals", "shots"}
-ROCKET_OPTIONAL_STATS = {"assists", "saves", "demos"}
-
-DEFAULT_STATS = {
-    GameMode.ARENA: ["kills", "deaths", "assists"],
-    GameMode.ROCKET: ["goals", "assists", "shots", "saves", "demos"],
+# What each game can generate. The origin stores kills/deaths/assists/score/boost,
+# so everything else (headshots, goals, shots, saves, demos) arrives as `score`
+# events carrying that action's points.
+FEATURES = {
+    GameMode.ARENA: {"required": {"kills"}, "optional": {"assists", "headshots", "falls"}},
+    GameMode.ROCKET: {"required": {"goals", "shots"}, "optional": {"assists", "saves", "demos", "boost"}},
 }
+FEATURE_ORDER = ["kills", "goals", "shots", "assists", "saves", "demos", "headshots", "falls", "boost"]
 
 
 class _Cfg(BaseModel):
@@ -36,75 +35,72 @@ class MatchGroup(_Cfg):
     )
     actions_per_second: float = Field(
         default=5.0,
-        ge=0,
+        gt=0,
         le=1000,
-        description="Gameplay moments per second per match. One moment emits 1+ events (e.g. kill + death + assists).",
+        description="Gameplay moments per second per match. One moment can send several events (kill + assists).",
     )
-    tick_hz: float = Field(default=0.0, ge=0, le=120, description="Telemetry snapshots per second (0 = off)")
-    duration_s: int = Field(default=300, ge=0, description="Match length; 0 = endless")
+    duration_s: int = Field(default=300, ge=1, le=86400, description="Match length (the origin requires 1-86400)")
     on_end: Literal["stop", "restart"] = Field(
         default="stop", description="restart = start a fresh match with a new id when one finishes"
     )
     start_offset_s: float = Field(default=0.0, ge=0, description="Delay before this group starts")
-    stats: list[str] | None = Field(default=None, description="Per-player counters to generate")
+    features: list[str] | None = Field(default=None, description="Which actions to generate (default: all)")
 
     # arena-only
-    players: int = Field(default=12, ge=2, le=100)
-    teams: int = Field(default=0, ge=0, le=8, description="0 = free-for-all")
-    score_limit: int | None = Field(default=None, ge=1, description="End when a player (or team) reaches N kills")
+    players: int = Field(default=12, ge=2, le=200, description="Split evenly across the two teams")
 
     # rocket-only
     team_size: int = Field(default=3, ge=1, le=4)
-    max_overtime_s: int = Field(default=300, ge=0)
+    tick_hz: float = Field(default=10.0, gt=0, le=60, description="Internal boost simulation rate")
+    boost_interval_s: float = Field(
+        default=1.0, ge=0, description="Min game seconds between boost updates per player (0 = every change)"
+    )
 
     @model_validator(mode="after")
     def _check(self) -> MatchGroup:
-        if self.stats is None:
-            self.stats = list(DEFAULT_STATS[self.mode])
-        stats = set(self.stats)
-        if self.mode == GameMode.ARENA:
-            req, opt = ARENA_REQUIRED_STATS, ARENA_OPTIONAL_STATS
-            if self.teams == 1:
-                raise ValueError("arena teams must be 0 (free-for-all) or >= 2")
-            if self.teams and self.players < self.teams:
-                raise ValueError("arena needs at least one player per team")
-        else:
-            req, opt = ROCKET_REQUIRED_STATS, ROCKET_OPTIONAL_STATS
-        unknown = stats - req - opt
+        spec = FEATURES[self.mode]
+        allowed = spec["required"] | spec["optional"]
+        feats = set(self.features) if self.features is not None else set(allowed)
+        unknown = feats - allowed
         if unknown:
-            raise ValueError(f"unknown stats for {self.mode.value}: {sorted(unknown)}; allowed: {sorted(req | opt)}")
-        missing = req - stats
+            raise ValueError(f"unknown features for {self.mode.value}: {sorted(unknown)}; allowed: {sorted(allowed)}")
+        missing = spec["required"] - feats
         if missing:
-            raise ValueError(f"{self.mode.value} always produces {sorted(missing)}; add them to stats")
-        # keep a stable, canonical order
-        order = ["kills", "deaths", "goals", "assists", "shots", "saves", "demos", "damage", "headshots"]
-        self.stats = [s for s in order if s in stats]
+            raise ValueError(f"{self.mode.value} always generates {sorted(missing)}; add them to features")
+        self.features = [f for f in FEATURE_ORDER if f in feats]
+        if self.mode == GameMode.ARENA and self.players > 200:
+            raise ValueError("arena supports at most 200 players (100 per team)")
         return self
 
     @property
     def player_count(self) -> int:
         return self.team_size * 2 if self.mode == GameMode.ROCKET else self.players
 
+    def has(self, feature: str) -> bool:
+        return feature in (self.features or [])
+
 
 class HttpConfig(_Cfg):
-    origin_url: str = "http://origin:8000"
-    events_path: str = "/matches/{match_id}/events"
-    health_path: str = "/health"
+    origin_url: str = "http://game-origin:8000"
+    health_path: str = Field(default="/ready", description="/ready also checks PostgreSQL")
     timeout_s: float = Field(default=2.0, gt=0)
     max_retries: int = Field(default=5, ge=0)
     backoff_base_s: float = Field(default=0.1, ge=0)
     backoff_max_s: float = Field(default=2.0, ge=0)
     concurrency_per_match: int = Field(default=4, ge=1, le=64)
     queue_size: int = Field(default=5000, ge=1)
-    wait_for_origin_s: float = Field(default=120.0, ge=0, description="0 = don't wait for /health")
+    wait_for_origin_s: float = Field(default=120.0, ge=0, description="0 = don't wait for the health check")
 
 
 class SimConfig(_Cfg):
     seed: int = 4207
+    match_id_offset: int = Field(
+        default=0, ge=0, description="Added to every match id: fresh ids per benchmark run without editing YAML"
+    )
     sink: Literal["http", "stdout", "file", "null"] = "http"
     output_path: str | None = Field(default=None, description="Target for sink=file (JSON lines)")
     metrics_port: int = Field(default=9100, ge=0, description="0 = no metrics server")
-    speed: float = Field(default=1.0, gt=0, description="Simulated seconds per wall-clock second")
+    speed: float = Field(default=1.0, ge=1.0, description="Fast-forward factor (>= 1; the origin runs on wall time)")
     http: HttpConfig = Field(default_factory=HttpConfig)
     matches: list[MatchGroup] = Field(default_factory=lambda: [MatchGroup(mode=GameMode.ARENA)])
 
@@ -115,12 +111,15 @@ class SimConfig(_Cfg):
         for g in self.matches:
             if g.match_id_start is None:
                 g.match_id_start = next_id
+            g.match_id_start += self.match_id_offset
             ids = set(range(g.match_id_start, g.match_id_start + g.count))
             clash = ids & taken
             if clash:
                 raise ValueError(f"match ids overlap between groups: {sorted(clash)[:5]}")
             taken |= ids
-            next_id = max(taken) + 1
+            next_id = max(taken) + 1 - self.match_id_offset
+        if max(taken) > 2_000_000:
+            raise ValueError("match ids must be <= 2,000,000 (player ids are match_id * 1000 + n, a 32-bit int)")
         if self.sink == "file" and not self.output_path:
             raise ValueError("sink=file requires output_path")
         return self
@@ -133,6 +132,7 @@ ENV_OVERRIDES = {
     "ORIGIN_URL": ("http", "origin_url", str),
     "GAMESIM_ORIGIN_URL": ("http", "origin_url", str),
     "GAMESIM_SEED": (None, "seed", int),
+    "GAMESIM_MATCH_ID_OFFSET": (None, "match_id_offset", int),
     "GAMESIM_SINK": (None, "sink", str),
     "GAMESIM_OUTPUT_PATH": (None, "output_path", str),
     "GAMESIM_METRICS_PORT": (None, "metrics_port", int),
@@ -142,7 +142,6 @@ ENV_OVERRIDES = {
 # These apply to every match group (handy for benchmark sweeps without editing YAML).
 GROUP_ENV_OVERRIDES = {
     "GAMESIM_ACTIONS_PER_SECOND": ("actions_per_second", float),
-    "GAMESIM_TICK_HZ": ("tick_hz", float),
     "GAMESIM_DURATION_S": ("duration_s", int),
     "GAMESIM_ON_END": ("on_end", str),
 }

@@ -1,32 +1,84 @@
-"""Wire contract between the gameplay simulator and the origin API.
+"""Request bodies for the origin API (``origin/app/schemas.py``) and the
+simulator's unit of work, the ``Op``.
 
-Every event is POSTed as JSON to ``{ORIGIN_URL}/matches/{match_id}/events``.
+The schemas below mirror the origin's validation rules, so everything the
+simulator generates is checked against the same rules before it is sent (and
+the tests catch drift if either side changes).
 
-The origin does NOT need to understand game rules. Every event can be applied
-with the same generic rule (see ``gamesim.reference.MatchState.apply``):
+A match is three kinds of requests:
 
-    if event_id already seen: ignore (idempotent retries)
-    if type == "match_start": create match, players and teams from payload
-                              (if the match id already exists, a NEW match_start
-                              means a new simulator run: reset the match)
-    if type == "match_end":   mark match finished, store payload as summary
-    if type == "tick":        overwrite live telemetry (positions, boost, clock)
-    if stat is not None:      stats[player_id][stat] += value
-    score[player_id]         += points
-    team_score[team_id]      += team_score_delta
-
-``seq`` is a strictly increasing per-match counter (0 = match_start). The
-origin can expose the highest applied ``seq`` as the leaderboard ``version``,
-which lets k6 / Grafana measure how stale a cached response is.
+    POST  /matches                     MatchCreate   (once, first)
+    POST  /matches/{match_id}/events   EventCreate   (kill / death / assist / score / boost)
+    PATCH /matches/{match_id}/finish   (no body)     (once, last)
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field, model_validator
+
+# --------------------------------------------------------------------------- origin schemas
+
+
+class PlayerCreate(BaseModel):
+    player_id: int = Field(gt=0)
+    username: str = Field(min_length=1, max_length=80)
+
+
+class TeamCreate(BaseModel):
+    team_id: int = Field(gt=0)
+    name: str = Field(min_length=1, max_length=80)
+    players: list[PlayerCreate] = Field(min_length=1, max_length=100)
+
+
+class MatchCreate(BaseModel):
+    match_id: int = Field(gt=0)
+    duration_seconds: int = Field(default=600, gt=0, le=86400)
+    teams: list[TeamCreate] = Field(min_length=2, max_length=2)
+
+    @model_validator(mode="after")
+    def unique_ids(self):
+        if len({t.team_id for t in self.teams}) != len(self.teams):
+            raise ValueError("Team IDs must be unique within a match")
+        player_ids = [p.player_id for t in self.teams for p in t.players]
+        if len(set(player_ids)) != len(player_ids):
+            raise ValueError("Each player can belong to only one team in a match")
+        return self
+
+
+EventType = Literal["kill", "death", "assist", "score", "boost"]
+
+
+class EventCreate(BaseModel):
+    event_id: str = Field(min_length=1, max_length=120)
+    type: EventType
+    timestamp: datetime
+    player_id: int = Field(gt=0)
+    target_player_id: int | None = Field(default=None, gt=0)
+    points: int = Field(default=0, ge=0, le=10000)
+    boost: int | None = Field(default=None, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def validate_by_type(self):
+        if self.timestamp.tzinfo is None or self.timestamp.utcoffset() is None:
+            raise ValueError("timestamp must include a timezone, e.g. Z")
+        if self.type == "kill":
+            if self.target_player_id is None or self.target_player_id == self.player_id:
+                raise ValueError("kill requires a different target_player_id")
+        elif self.target_player_id is not None:
+            raise ValueError("target_player_id is only allowed for kill events")
+        if self.type == "boost" and self.boost is None:
+            raise ValueError("boost events require boost between 0 and 100")
+        if self.type != "boost" and self.boost is not None:
+            raise ValueError("boost is only allowed for boost events")
+        return self
+
+
+# --------------------------------------------------------------------------- simulator ops
 
 
 class GameMode(str, Enum):
@@ -34,136 +86,58 @@ class GameMode(str, Enum):
     ROCKET = "rocket"
 
 
-class EventType(str, Enum):
-    # lifecycle
-    MATCH_START = "match_start"
-    MATCH_END = "match_end"
-    # live telemetry snapshot (high frequency, not a stat)
-    TICK = "tick"
-    # arena stat events
-    KILL = "kill"
-    DEATH = "death"
-    ASSIST = "assist"
-    DAMAGE = "damage"
-    HEADSHOT = "headshot"
-    # rocket stat events
-    GOAL = "goal"
-    SHOT = "shot"
-    SAVE = "save"
-    DEMO = "demo"
+OpKind = Literal["create_match", "event", "finish_match"]
 
 
-# Which per-player counter each stat event increments.
-STAT_FOR_EVENT: dict[EventType, str] = {
-    EventType.KILL: "kills",
-    EventType.DEATH: "deaths",
-    EventType.ASSIST: "assists",
-    EventType.DAMAGE: "damage",
-    EventType.HEADSHOT: "headshots",
-    EventType.GOAL: "goals",
-    EventType.SHOT: "shots",
-    EventType.SAVE: "saves",
-    EventType.DEMO: "demos",
-}
+@dataclass(frozen=True)
+class Op:
+    """One request to the origin, in game-time order for its match."""
 
-
-class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", use_enum_values=True)
-
-
-class Vec3(_Strict):
-    x: float
-    y: float
-    z: float = 0.0
-
-
-class TeamInfo(_Strict):
-    team_id: str
-    name: str
-
-
-class PlayerInfo(_Strict):
-    player_id: str
-    display_name: str
-    team_id: str | None = None
-
-
-class MatchStartPayload(_Strict):
-    kind: Literal["match_start"] = "match_start"
-    run_id: str = Field(description="Hash of seed + match config; also embedded in every event_id")
-    mode: GameMode
-    duration_s: int = Field(description="Regulation length; 0 = endless match")
-    stats: list[str] = Field(description="Per-player counters this match will produce")
-    teams: list[TeamInfo] = Field(default_factory=list, description="Empty for free-for-all")
-    players: list[PlayerInfo]
-
-
-class PlayerState(_Strict):
-    player_id: str
-    pos: Vec3
-    boost: int | None = Field(default=None, ge=0, le=100, description="Rocket mode only")
-    health: int | None = Field(default=None, ge=0, le=100, description="Arena mode only")
-
-
-class TickPayload(_Strict):
-    kind: Literal["tick"] = "tick"
-    time_remaining_s: float | None = Field(description="None for endless matches")
-    overtime: bool = False
-    team_scores: dict[str, int] = Field(default_factory=dict)
-    ball: Vec3 | None = None
-    players: list[PlayerState]
-
-
-class MatchEndPayload(_Strict):
-    kind: Literal["match_end"] = "match_end"
-    reason: Literal["time_expired", "overtime_goal", "score_limit", "shutdown"]
-    elapsed_s: float
-    team_scores: dict[str, int] = Field(default_factory=dict)
-    winner_team_id: str | None = None
-    winner_player_id: str | None = None
-
-
-Payload = Annotated[
-    MatchStartPayload | TickPayload | MatchEndPayload,
-    Field(discriminator="kind"),
-]
-
-
-class GameplayEvent(_Strict):
-    """One POST body sent to ``/matches/{match_id}/events``."""
-
-    event_id: str = Field(description="Globally unique, deterministic; use for dedup")
+    kind: OpKind
     match_id: int
-    run_id: str = Field(description="Same for every event of one simulator run of this match")
-    seq: int = Field(ge=0, description="Strictly increasing per match; 0 is match_start")
-    type: EventType
-    timestamp: datetime
-    game_time_s: float = Field(description="Seconds since match start (simulated clock)")
-    player_id: str | None = None
-    target_player_id: str | None = None
-    team_id: str | None = None
-    points: int = 0
-    stat: str | None = Field(default=None, description="Counter to increment, e.g. 'kills'")
-    value: int = Field(default=1, description="Amount added to `stat`")
-    team_score_delta: int = 0
-    payload: Payload | None = None
+    seq: int  # 0 = create_match, strictly increasing per match
+    game_time_s: float
+    body: MatchCreate | EventCreate | None = None
+    reason: str | None = None  # finish_match only: why the match ended
+
+    @property
+    def method(self) -> str:
+        return {"create_match": "POST", "event": "POST", "finish_match": "PATCH"}[self.kind]
+
+    @property
+    def path(self) -> str:
+        if self.kind == "create_match":
+            return "/matches"
+        if self.kind == "event":
+            return f"/matches/{self.match_id}/events"
+        return f"/matches/{self.match_id}/finish"
+
+    @property
+    def type(self) -> str:
+        """Metric label: create_match / kill / death / assist / score / boost / finish_match."""
+        return self.body.type if self.kind == "event" else self.kind
+
+    @property
+    def label(self) -> str:
+        return self.body.event_id if self.kind == "event" else f"{self.kind} {self.match_id}"
+
+    def json_body(self) -> dict | None:
+        if self.body is None:
+            return None
+        return self.body.model_dump(mode="json", exclude_none=True)
 
     def to_json_dict(self) -> dict:
-        return self.model_dump(mode="json", exclude_none=True)
+        """Line format for the stdout/file sinks and `gamesim generate`."""
+        d = {"method": self.method, "path": self.path, "game_time_s": self.game_time_s}
+        if self.body is not None:
+            d["body"] = self.json_body()
+        return d
 
 
-def make_event_id(match_id: int, run_id: str, seq: int) -> str:
-    """e.g. ``match101-a1b2c3-event204``.
-
-    ``run_id`` is a hash of (seed, match config): re-running the same scenario
-    (or a restarted simulator pod) re-sends identical ids, so the origin's
-    dedup makes retries/restarts harmless; a new seed or config gets new ids.
-    """
-    return f"match{match_id}-{run_id}-event{seq}"
+def player_id_for(match_id: int, n: int) -> int:
+    """Origin player ids are global integers: match 101, player 7 -> 101007."""
+    return match_id * 1000 + n
 
 
-def event_json_schema() -> dict:
-    schema = GameplayEvent.model_json_schema()
-    schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-    schema["title"] = "GameplayEvent"
-    return schema
+def event_id_for(match_id: int, seq: int) -> str:
+    return f"match{match_id}-event{seq}"
